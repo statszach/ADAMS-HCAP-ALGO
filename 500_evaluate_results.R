@@ -1,7 +1,7 @@
 rm(list = setdiff(ls(), lsf.str())[!(setdiff(ls(), lsf.str()) %in% "params")])
 user <- "Emma"
 if (Sys.info()["sysname"] == "Windows") {
-    code_filepath <- "C:/Users/emmanich/code/ADAMS-HCAP-ALGO/"
+    code_filepath <- "C:/Users/emmanich.HP/code/ADAMS-HCAP-ALGO/"
 } else {
     code_filepath <- "/Users/emmanich/code/ADAMS-HCAP-ALGO/"
 }
@@ -30,11 +30,11 @@ fulldata <- as.data.table(Reduce(
     function(x, y) left_join(x, y, by = "ADAMSSID"),
     list(
         tidied, algo_data[, .(ADAMSSID, diagnosis_true = diagnosis_adjusted_2cat, predicted_hcap = predicted_2cat)],
-        results_1066[, .(ADAMSSID, predicted_1066 = pred1066_dementia, prob1066 = pred1066_dementia_prob)]
+        results_1066[, .(ADAMSSID, predicted_1066 = pred1066_dementia)]
     )
 ))
 
-## relevel binary diagnosis so first level is No dementia in all cases
+## relevel binary diagnosis so Dementia is the positive outcome
 dem_cols <- c("diagnosis_true", "predicted_hcap", "predicted_1066")
 fulldata[, (dem_cols) := lapply(.SD, function(x) relevel(x, ref = "Dementia")), .SDcols = dem_cols]
 
@@ -47,92 +47,144 @@ fulldata[, dementia_1066_num := as.numeric(predicted_1066 == "Dementia")]
 fulldata[, weight := scale(weight, center = FALSE, scale = sum(weight) / .N)] ## scale weights to sum to n
 fulldata_design <- svydesign(ids = ~cluster, weights = ~weight, strata = ~strata, data = fulldata, nest = TRUE)
 
-# For diagnosis_true
-totaln_dementia_true <- nrow(fulldata[!is.na(dementia_true_num)])
-n_dementia_true <- fulldata[, sum(dementia_true_num, na.rm = TRUE)]
-prevalence_true <- as.numeric(svymean(~dementia_true_num, fulldata_design))[1]
+# Both types incorporate survey sampling weights. "Weighted" additionally gives
+# partial credit to adjacent diagnoses using Fleiss-Cohen (quadratic) weights.
+get_survey_kappas <- function(design, truth, algo) {
+    truth_levels <- levels(design$variables[[truth]])
+    algo_levels <- levels(design$variables[[algo]])
 
-# For predicted_hcap
-totaln_dementia_hcap <- nrow(fulldata[!is.na(dementia_hcap_num)])
-n_dementia_hcap <- fulldata[, sum(dementia_hcap_num, na.rm = TRUE)]
-prevalence_hcap <- as.numeric(svymean(~dementia_hcap_num, fulldata_design))[1]
-# sens_hcap <- svymean(~dementia_hcap_num, subset(fulldata_design, dementia_true_num == 1)) these give same answers
-# spec_hcap <- svymean(~I(dementia_hcap_num == 0), subset(fulldata_design, dementia_true_num == 0))
-sens_hcap <- fulldata %>%
-    yardstick::sens(truth = diagnosis_true, estimate = predicted_hcap, case_weights = weight) %>%
-    pull(.estimate)
-spec_hcap <- fulldata %>%
-    yardstick::spec(truth = diagnosis_true, estimate = predicted_hcap, case_weights = weight) %>%
-    pull(.estimate)
-acc_hcap <- fulldata %>%
-    yardstick::accuracy(truth = diagnosis_true, estimate = predicted_hcap, case_weights = weight) %>%
-    pull(.estimate)
-tpw_hcap <- fulldata[dementia_hcap_num == 1 & dementia_true_num == 1, sum(weight)]
-tnw_hcap <- fulldata[dementia_hcap_num == 0 & dementia_true_num == 0, sum(weight)]
-fpw_hcap <- fulldata[dementia_hcap_num == 1 & dementia_true_num == 0, sum(weight)]
-fnw_hcap <- fulldata[dementia_hcap_num == 0 & dementia_true_num == 1, sum(weight)]
-wtable_hcap <- survey::svytable(as.formula("~dementia_hcap_num + dementia_true_num"), design = fulldata_design)
-kappa_hcap <- vcd::Kappa(wtable_hcap, weights = "Fleiss-Cohen")$Unweighted[[1]]
+    # Align category order and retain absent levels within survey subgroups.
+    design$variables$kappa_truth <- factor(design$variables[[truth]], levels = truth_levels)
+    design$variables$kappa_algo <- factor(design$variables[[algo]], levels = truth_levels)
+    design <- subset(design, !is.na(kappa_truth) & !is.na(kappa_algo))
+    types <- if (length(truth_levels) == 3L) c("Unweighted", "Weighted") else "Unweighted"
+    result <- data.table(type = types, mean = NA_real_, lower = NA_real_, upper = NA_real_)
 
-# For predicted_1066
-totaln_dementia_1066 <- nrow(fulldata[!is.na(dementia_1066_num)])
-n_dementia_1066 <- fulldata[, sum(dementia_1066_num, na.rm = TRUE)]
-prevalence_1066 <- as.numeric(svymean(~dementia_1066_num, fulldata_design, na.rm = TRUE))[1]
-# sens_1066 <- svymean(~dementia_1066_num, subset(fulldata_design, dementia_true_num == 1), na.rm = TRUE)
-# spec_1066 <- svymean(~I(dementia_1066_num == 0), subset(fulldata_design, dementia_true_num == 0), na.rm = TRUE)
-sens_1066 <- fulldata %>%
-    yardstick::sens(truth = diagnosis_true, estimate = predicted_1066, case_weights = weight, na_rm = TRUE) %>%
-    pull(.estimate)
-spec_1066 <- fulldata %>%
-    yardstick::spec(truth = diagnosis_true, estimate = predicted_1066, case_weights = weight, na_rm = TRUE) %>%
-    pull(.estimate)
-acc_1066 <- fulldata %>%
-    yardstick::accuracy(truth = diagnosis_true, estimate = predicted_1066, case_weights = weight, na_rm = TRUE) %>%
-    pull(.estimate)
-auc_1066 <- fulldata %>%
-    yardstick::roc_auc(truth = diagnosis_true, prob1066, case_weights = weight, na_rm = TRUE) %>%
-    pull(.estimate)
-tpw_1066 <- fulldata[dementia_1066_num == 1 & dementia_true_num == 1, sum(weight)]
-tnw_1066 <- fulldata[dementia_1066_num == 0 & dementia_true_num == 0, sum(weight)]
-fpw_1066 <- fulldata[dementia_1066_num == 1 & dementia_true_num == 0, sum(weight)]
-fnw_1066 <- fulldata[dementia_1066_num == 0 & dementia_true_num == 1, sum(weight)]
-wtable_1066 <- survey::svytable(as.formula("~dementia_1066_num + dementia_true_num"), design = fulldata_design)
-kappa_1066 <- vcd::Kappa(wtable_1066, weights = "Fleiss-Cohen")$Unweighted[[1]]
+    unweighted <- survey::svykappa(~kappa_truth + kappa_algo, design = design)
+    limits <- confint(unweighted, level = 0.95, df = survey::degf(design))
+    result[type == "Unweighted", `:=`(
+        mean = as.numeric(coef(unweighted))[1], lower = limits[1], upper = limits[2]
+    )]
 
-# Create the table
-summary_table <- data.table(
-    category = c("diagnosis_true", "predicted_hcap", "predicted_1066"),
-    n_dementia = c(n_dementia_true, n_dementia_hcap, n_dementia_1066),
-    total_n = c(totaln_dementia_true, totaln_dementia_hcap, totaln_dementia_1066),
-    weighted_prevalence = c(prevalence_true, prevalence_hcap, prevalence_1066),
-    true_positives_weighted = c(NA, tpw_hcap, tpw_1066),
-    true_negatives_weighted = c(NA, tnw_hcap, tnw_1066),
-    false_positives_weighted = c(NA, fpw_hcap, fpw_1066),
-    false_negatives_weighted = c(NA, fnw_hcap, fnw_1066),
-    weighted_sensitivity = c(NA, sens_hcap, sens_1066),
-    weighted_specificity = c(NA, spec_hcap, spec_1066),
-    weighted_accuracy = c(NA, acc_hcap, acc_1066),
-    weighted_kappa = c(NA, kappa_hcap, kappa_1066),
-    auc = c(NA, NA, auc_1066)
-)
+    if (length(truth_levels) == 3L) {
+        # W[i,j] = 1 - ((i-j)/(K-1))^2: diagonal 1, adjacent 0.75, opposite 0.
+        # Existing factor order defines severity order (reversing it is equivalent).
+        scores <- seq_along(truth_levels)
+        category_weights <- 1 - (outer(scores, scores, "-") / (length(scores) - 1))^2
+        design <- update(design,
+            truth_score = as.numeric(kappa_truth), algo_score = as.numeric(kappa_algo)
+        )
+        design <- update(design,
+            agreement = category_weights[cbind(truth_score, algo_score)],
+            truth_squared = truth_score^2, algo_squared = algo_score^2
+        )
+        moments <- survey::svymean(
+            ~agreement + truth_score + algo_score + truth_squared + algo_squared,
+            design = design
+        )
+        # Under independent marginal diagnoses, expected agreement is
+        # 1 - (E[X^2] + E[Y^2] - 2*E[X]*E[Y])/4. The contrast propagates
+        # all covariances through (observed - expected)/(1 - expected).
+        weighted <- survey::svycontrast(moments, quote(
+            (agreement - (1 - (truth_squared + algo_squared - 2 * truth_score * algo_score) / 4)) /
+                ((truth_squared + algo_squared - 2 * truth_score * algo_score) / 4)
+        ))
+        limits <- confint(weighted, level = 0.95, df = survey::degf(design))
+        result[type == "Weighted", `:=`(
+            mean = as.numeric(coef(weighted))[1], lower = limits[1], upper = limits[2]
+        )]
+    }
+    result
+}
 
-## all columns to two decimal places where relevant
-round_cols <- c(
-    "true_positives_weighted", "true_negatives_weighted", "false_positives_weighted", "false_negatives_weighted", "weighted_prevalence",
-    "weighted_sensitivity", "weighted_specificity", "weighted_accuracy", "weighted_kappa", "auc"
-)
+# Use survey logit intervals for proportions; empty denominators display as blank.
+survey_proportion_ci <- function(formula, design) {
+    if (nrow(design$variables) == 0L) return("")
+    design_df <- survey::degf(design)
+    estimate <- survey::svyciprop(
+        formula, design = design, method = "logit", level = 0.95,
+        df = design_df, na.rm = TRUE
+    )
+    # svyciprop stores the interval at the level specified above.
+    limits <- confint(estimate)
+    sprintf("%.2f (%.2f to %.2f)", as.numeric(coef(estimate))[1], limits[1], limits[2])
+}
+
+make_diagnosis_summary <- function(prediction, category, compare = TRUE) {
+    design <- fulldata_design
+    design$variables$predicted <- design$variables[[prediction]]
+    design$variables$observed <- design$variables$dementia_true_num
+    available_design <- subset(design, !is.na(predicted))
+
+    # Prevalence and sample sizes use all available diagnoses for this row.
+    result <- data.table(
+        category = category,
+        n_dementia = sum(available_design$variables$predicted),
+        total_n = nrow(available_design$variables),
+        weighted_prevalence = survey_proportion_ci(~predicted, available_design),
+        true_positives_weighted = NA_real_, true_negatives_weighted = NA_real_,
+        false_positives_weighted = NA_real_, false_negatives_weighted = NA_real_,
+        weighted_sensitivity = "", weighted_specificity = "",
+        weighted_ppv = "", weighted_npv = "", weighted_accuracy = "", weighted_kappa = ""
+    )
+    if (!compare) return(result)
+
+    # Paired diagnoses define all performance measures. Subsetting the full
+    # design retains the survey structure for domain variance estimation.
+    paired_design <- subset(design, !is.na(observed) & !is.na(predicted))
+    paired_design <- update(
+        paired_design,
+        tp = as.numeric(predicted == 1 & observed == 1),
+        tn = as.numeric(predicted == 0 & observed == 0),
+        fp = as.numeric(predicted == 1 & observed == 0),
+        fn = as.numeric(predicted == 0 & observed == 1)
+    )
+    paired_data <- as.data.table(paired_design$variables)
+    result[, `:=`(
+        true_positives_weighted = paired_data[, sum(weight * tp)],
+        true_negatives_weighted = paired_data[, sum(weight * tn)],
+        false_positives_weighted = paired_data[, sum(weight * fp)],
+        false_negatives_weighted = paired_data[, sum(weight * fn)],
+        weighted_sensitivity = survey_proportion_ci(~predicted, subset(paired_design, observed == 1)),
+        weighted_specificity = survey_proportion_ci(~I(as.numeric(predicted == 0)), subset(paired_design, observed == 0)),
+        # PPV = TP/(TP+FP); NPV = TN/(TN+FN).
+        weighted_ppv = survey_proportion_ci(~observed, subset(paired_design, predicted == 1)),
+        weighted_npv = survey_proportion_ci(~I(as.numeric(observed == 0)), subset(paired_design, predicted == 0)),
+        weighted_accuracy = survey_proportion_ci(~I(as.numeric(predicted == observed)), paired_design)
+    )]
+
+    kappa_design <- update(paired_design,
+        observed_factor = factor(observed, levels = c(0, 1)),
+        predicted_factor = factor(predicted, levels = c(0, 1))
+    )
+    kappa <- get_survey_kappas(kappa_design, "observed_factor", "predicted_factor")
+    if (is.finite(kappa$mean[1])) {
+        result[, weighted_kappa := sprintf("%.2f (%.2f to %.2f)", kappa$mean[1], kappa$lower[1], kappa$upper[1])]
+    }
+    result
+}
+
+summary_table <- rbindlist(list(
+    make_diagnosis_summary("dementia_true_num", "diagnosis_true", compare = FALSE),
+    make_diagnosis_summary("dementia_hcap_num", "predicted_hcap"),
+    make_diagnosis_summary("dementia_1066_num", "predicted_1066")
+))
+
+## Counts retain their existing formatting and do not receive confidence intervals.
+round_cols <- c("true_positives_weighted", "true_negatives_weighted", "false_positives_weighted", "false_negatives_weighted")
 summary_table[, (round_cols) := lapply(.SD, function(x) ifelse(is.na(x), "", sprintf("%0.2f", x))), .SDcols = round_cols]
 
-## clean names
+## clean names; asterisks retain the existing indication of survey weighting
 setnames(
     summary_table, c(
         "category", "n_dementia", "total_n", "weighted_prevalence", "true_positives_weighted", "true_negatives_weighted",
         "false_positives_weighted", "false_negatives_weighted", "weighted_sensitivity", "weighted_specificity",
-        "weighted_accuracy", "weighted_kappa", "auc"
+        "weighted_ppv", "weighted_npv", "weighted_accuracy", "weighted_kappa"
     ),
     c(
-        "Category", "N with Dementia", "Total N", "Prevalence*", "TP*", "TN*", "FP*", "FN*",
-        "Sensitivity*", "Specificity*", "Accuracy*", "Kappa*", "AUC*"
+        "Category", "N with Dementia", "Total N", "Prevalence* (95% CI)", "TP*", "TN*", "FP*", "FN*",
+        "Sensitivity* (95% CI)", "Specificity* (95% CI)", "PPV* (95% CI)", "NPV* (95% CI)",
+        "Accuracy* (95% CI)", "Kappa* (95% CI)"
     )
 )
 
@@ -173,19 +225,19 @@ make_contingency_plot <- function(algorithm_data = algo_data, row) {
 
     ## get kappas
     design <- survey::svydesign(ids = ~cluster, weights = ~weight, strata = ~strata, nest = TRUE, data = data)
-    weighted_table <- survey::svytable(as.formula(paste0("~", algo, "+", truth)), design = design)
-    kappas <- vcd::Kappa(weighted_table, weights = "Fleiss-Cohen")
-    kappas_confint <- confint(kappas)
+    kappas <- get_survey_kappas(design, truth, algo)
+    unweighted <- kappas[type == "Unweighted"]
 
     ## get text
     text_toinclude <- paste0(
-        "Unweighted Kappa = ", sprintf("%.2f", kappas$Unweighted[1]),
-        " (95% CI: ", sprintf("%.2f", kappas_confint[1, 1]), " to ", sprintf("%.2f", kappas_confint[1, 2]), ")"
+        "Unweighted Kappa = ", sprintf("%.2f", unweighted$mean),
+        " (95% CI: ", sprintf("%.2f", unweighted$lower), " to ", sprintf("%.2f", unweighted$upper), ")"
     )
     if (data[, length(levels(get(truth)))] > 2) {
+        weighted <- kappas[type == "Weighted"]
         text_toinclude <- paste0(
-            text_toinclude, "\nWeighted Kappa = ", sprintf("%.2f", kappas$Weighted[1]),
-            " (95% CI: ", sprintf("%.2f", kappas_confint[2, 1]), " to ", sprintf("%.2f", kappas_confint[2, 2]), ")"
+            text_toinclude, "\nWeighted Kappa = ", sprintf("%.2f", weighted$mean),
+            " (95% CI: ", sprintf("%.2f", weighted$lower), " to ", sprintf("%.2f", weighted$upper), ")"
         )
     }
 
@@ -316,31 +368,20 @@ algo_data[, educ := factor(
 get_kappa_bycat <- function(algorithm_data, truth, algo, cat) {
     ## get data
     data <- copy(algorithm_data)
-    data[, weight := scale(weight, center = FALSE, scale = sum(weight) / .N), by = cat] ## scale weights to sum to n
+    data[, weight := scale(weight, center = FALSE, scale = sum(weight) / .N)] ## scale weights to sum to n
+    design <- survey::svydesign(ids = ~cluster, weights = ~weight, strata = ~strata, nest = TRUE, data = data)
 
-    ## get kappas
-    designs <- lapply(data[, levels(get(cat))], function(x) survey::svydesign(ids = ~cluster, weights = ~weight, strata = ~strata, nest = TRUE, data = data, subset = get(cat) == x))
-    weighted_tables <- lapply(designs, function(x) survey::svytable(as.formula(paste0("~", algo, "+", truth)), design = x))
-    kappas <- lapply(weighted_tables, function(x) vcd::Kappa(x))
-    kappas_confint <- lapply(kappas, confint)
-
-    ## create results table
-    kappa_dt <- rbindlist(lapply(1:data[, length(levels(get(cat)))], function(x) {
-        data.table(
-            var = cat,
-            category = data[, levels(get(cat))][x],
-            type = c("Unweighted", "Weighted"),
-            mean = c(kappas[[x]]$Unweighted[1], kappas[[x]]$Weighted[1]),
-            lower = c(kappas_confint[[x]][1, 1], kappas_confint[[x]][2, 1]),
-            upper = c(kappas_confint[[x]][1, 2], kappas_confint[[x]][2, 2])
-        )
-    }))
-
-    if (data[, length(levels(get(truth)))] == 2) {
-        kappa_dt <- kappa_dt[type == "Unweighted"] ## only keep unweighted if 2 categories
+    # Define each subgroup as a domain of the full design for survey variances.
+    categories <- data[, levels(get(cat))]
+    results <- vector("list", length(categories))
+    for (i in seq_along(categories)) {
+        in_category <- !is.na(design$variables[[cat]]) & design$variables[[cat]] == categories[i]
+        subgroup_design <- design[in_category, ]
+        category_result <- get_survey_kappas(subgroup_design, truth, algo)
+        category_result[, `:=`(var = cat, category = categories[i])]
+        results[[i]] <- category_result
     }
-
-    return(kappa_dt)
+    rbindlist(results)
 }
 
 ## get kappas for 3 category version

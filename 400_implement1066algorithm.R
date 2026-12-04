@@ -1,7 +1,7 @@
 rm(list = setdiff(ls(), lsf.str())[!(setdiff(ls(), lsf.str()) %in% "params")])
 user <- "Emma"
 if (Sys.info()["sysname"] == "Windows") {
-  code_filepath <- "C:/Users/emmanich/code/ADAMS-HCAP-ALGO/"
+  code_filepath <- "C:/Users/emmanich.HP/code/ADAMS-HCAP-ALGO/"
 } else {
   code_filepath <- "/Users/emmanich/code/ADAMS-HCAP-ALGO/"
 }
@@ -17,8 +17,9 @@ data_for1066 <- data.table(tidied)
 data_for1066 <- as.data.table(merge(data_for1066, fscores, by = "ADAMSSID"))
 setnames(data_for1066, c("vdori1", "vdvis1"), c("ORI", "VIS"))
 
-## amount of missing data for each variable
-missing_data_summary <- data_for1066[, lapply(.SD, function(x) sum(is.na(x))), .SDcols = c("MEM", "LFL", "ORI", "EXF", "VIS", "blessed", "iqcode_mean", "aRECALLcs", "COGSCORE")]
+## amount of missing data for each variable and overall
+data_for1066[, anymiss_1066 := ifelse(rowSums(is.na(.SD)) > 0, NA, 0), .SDcols = c("RELSCORE", "aRECALLcs", "COGSCORE")]
+missing_data_summary <- data_for1066[, lapply(.SD, function(x) sum(is.na(x))), .SDcols = c("MEM", "LFL", "ORI", "EXF", "VIS", "blessed", "iqcode_mean", "aRECALLcs", "COGSCORE", "RELSCORE", "anymiss_1066")]
 print(missing_data_summary)
 
 ## impute missing components of the 1066 algorithm
