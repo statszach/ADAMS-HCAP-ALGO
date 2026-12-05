@@ -70,7 +70,7 @@ get_survey_kappas <- function(design, truth, algo) {
         # W[i,j] = 1 - ((i-j)/(K-1))^2: diagonal 1, adjacent 0.75, opposite 0.
         # Existing factor order defines severity order (reversing it is equivalent).
         scores <- seq_along(truth_levels)
-        category_weights <- 1 - (outer(scores, scores, "-") / (length(scores) - 1))^2
+        category_weights <- 1 - (outer(scores, scores, "-") / (length(scores) - 1))^2 ## Fleiss-Cohen quadratic weights
         design <- update(design,
             truth_score = as.numeric(kappa_truth), algo_score = as.numeric(kappa_algo)
         )
@@ -193,6 +193,9 @@ summary_table[, Category := case_when(
     Category == "predicted_hcap" ~ "HCAP Algorithm",
     Category == "predicted_1066" ~ "10/66 Algorithm"
 )]
+
+## Display measures as rows and diagnosis sources as columns, preserving their order.
+summary_table <- data.table::transpose(summary_table, keep.names = "Measure", make.names = "Category")
 
 openxlsx::write.xlsx(summary_table, paste0(images_filepath, "diagnosis_summary_table_", date, ".xlsx"))
 
@@ -435,13 +438,26 @@ predictors <- c("age_group", "gender", "educ", "race")
 
 ## survey design
 rr_design <- survey::svydesign(ids = ~cluster, weights = ~weight, strata = ~strata, nest = TRUE, data = algo_data)
+novascular_design <- subset(rr_design, !(diagnosis == "Vascular dementia"))
 
-## function to get risk ratios
-get_riskratios <- function(predictor) {
+## Fit each outcome once for the requested characteristics. Coefficients remain
+## on the log-risk scale for plotting and are exponentiated only for reporting.
+fit_riskratio_models <- function(model_predictors, design_obj = rr_design) {
+    outcomes <- c("misclassified", "underdiagnosed", "overdiagnosed")
+    models <- lapply(outcomes, function(outcome) {
+        survey::svyglm(reformulate(model_predictors, response = outcome), design = design_obj, family = poisson())
+    })
+    names(models) <- outcomes
+    models
+}
+
+## Extract one characteristic's estimates from separate or mutually adjusted models.
+get_riskratios <- function(predictor, design_obj = rr_design, models = NULL) {
     print(predictor)
+    if (is.null(models)) models <- fit_riskratio_models(predictor, design_obj)
 
     ## misclassification risk ratios
-    m_model <- survey::svyglm(as.formula(paste0("misclassified ~ ", predictor)), design = rr_design, family = poisson())
+    m_model <- models[["misclassified"]]
     m_params <- parameters::parameters(m_model)
     m_select <- grepl(predictor, m_params$Parameter)
     m_params_dt <- data.table(
@@ -455,7 +471,7 @@ get_riskratios <- function(predictor) {
     m_dt[, `:=`(pred = predictor, type = "Total differential\nclassification")]
 
     ## underdiagnosis risk ratios
-    u_model <- survey::svyglm(as.formula(paste0("underdiagnosed ~ ", predictor)), design = rr_design, family = poisson())
+    u_model <- models[["underdiagnosed"]]
     u_params <- parameters::parameters(u_model)
     u_select <- grepl(predictor, u_params$Parameter)
     u_params_dt <- data.table(
@@ -469,7 +485,7 @@ get_riskratios <- function(predictor) {
     u_dt[, `:=`(pred = predictor, type = "Algorithm < Clinical")]
 
     ## overdiagnosis risk ratios
-    o_model <- survey::svyglm(as.formula(paste0("overdiagnosed ~ ", predictor)), design = rr_design, family = poisson())
+    o_model <- models[["overdiagnosed"]]
     o_params <- parameters::parameters(o_model)
     o_select <- grepl(predictor, o_params$Parameter)
     o_params_dt <- data.table(
@@ -490,13 +506,23 @@ get_riskratios <- function(predictor) {
 
 rr_results <- rbindlist(lapply(predictors, get_riskratios))
 
+## Mutually adjust each outcome for age group, gender, education, and race.
+## Reuse the three fitted models when extracting each characteristic's estimates.
+rr_adjusted_models <- fit_riskratio_models(predictors)
+rr_results_adjusted <- rbindlist(lapply(predictors, get_riskratios, models = rr_adjusted_models))
+
 ## print for results
 rr_results[grepl("90", cat) & grepl("<", type), .(cat, exp(rr), exp(rr_low), exp(rr_high))]
 rr_results[grepl("College", cat) & grepl("<", type), .(cat, exp(rr), exp(rr_low), exp(rr_high))]
 rr_results[grepl("Black", cat) & grepl("<", type), .(cat, exp(rr), exp(rr_low), exp(rr_high))]
 
+## explore findings for Black race
+race_novascular_result <- get_riskratios("race", design_obj = novascular_design)
+race_novascular_result[grepl("Black", cat), .(type, exp(rr), exp(rr_low), exp(rr_high))]
+
 ## create necessary factors with correct order for plotting
-rr_plot_dt <- copy(rr_results)
+rr_plot_dt <- rbindlist(list("Unadjusted" = rr_results, "Mutually adjusted" = rr_results_adjusted), idcol = "adjustment")
+rr_plot_dt[, adjustment := factor(adjustment, levels = c("Unadjusted", "Mutually adjusted"))]
 rr_plot_dt[, cat_label := cat][, cat_label := gsub("age_group", "Age Group: ", cat_label)][, cat_label := gsub("gender", "Gender: ", cat_label)]
 rr_plot_dt[, cat_label := gsub("educ", "Education: ", cat_label)][, cat_label := gsub("race", "Race/ethnicity: ", cat_label)]
 rr_plot_dt[, cat_label := factor(cat_label, levels = rr_plot_dt[, rev(unique(cat_label))])]
@@ -508,29 +534,89 @@ discrete_lims <- unlist(lapply(1:length(cats), function(x) c(str_subset(rr_plot_
 discrete_lims <- discrete_lims[-length(discrete_lims)] ## remove the last skip
 
 ## plot results
+## Recalculate dodge positions here when rebuilding the plot: after coord_flip(),
+## positive offsets put Unadjusted above Mutually adjusted within each category.
+## All layers share these positions, including truncated-interval arrows.
+category_breaks <- which(discrete_lims != "skip")
+rr_plot_dt[, plot_position := match(as.character(cat_label), discrete_lims) +
+    fifelse(adjustment == "Unadjusted", 0.12, -0.12)]
+
 plot_breaks <- c(0.2, 0.4, 0.6, 0.8, 1, 2, 3, 4)
 log_breaks <- log(plot_breaks)
 y_limits <- c(log(0.2), log(4.2))
 rr_plot_dt[, lower_cap := pmax(rr_low, y_limits[1])]
 rr_plot_dt[, upper_cap := pmin(rr_high, y_limits[2])]
 
-rr_plot <- ggplot(rr_plot_dt, aes(x = cat_label, y = rr, ymin = rr_low, ymax = rr_high)) +
-    geom_point(color = "#2d6a2d") +
-    geom_errorbar(width = 0, color = "#2d6a2d") +
+rr_plot <- ggplot(rr_plot_dt, aes(x = plot_position, y = rr, ymin = rr_low, ymax = rr_high, color = adjustment)) +
+    geom_point() +
+    geom_errorbar(width = 0) +
     geom_segment(
-        data = rr_plot_dt[rr_low < y_limits[1]], aes(x = cat_label, xend = cat_label, y = upper_cap, yend = lower_cap),
-        arrow = arrow(length = unit(0.3, "cm"), type = "closed"), show.legend = FALSE, color = "#2d6a2d"
+        data = rr_plot_dt[rr_low < y_limits[1]], aes(xend = plot_position, y = upper_cap, yend = lower_cap),
+        arrow = arrow(length = unit(0.3, "cm"), type = "closed"), show.legend = FALSE
     ) +
     geom_segment(
-        data = rr_plot_dt[rr_high > y_limits[2]], aes(x = cat_label, xend = cat_label, y = lower_cap, yend = upper_cap),
-        arrow = arrow(length = unit(0.3, "cm"), type = "closed"), show.legend = FALSE, color = "#2d6a2d"
+        data = rr_plot_dt[rr_high > y_limits[2]], aes(xend = plot_position, y = lower_cap, yend = upper_cap),
+        arrow = arrow(length = unit(0.3, "cm"), type = "closed"), show.legend = FALSE
     ) +
     geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
     facet_wrap(~type, nrow = 1) +
-    labs(x = "", y = "Relative risk") +
-    scale_x_discrete(breaks = rr_plot_dt[, levels(cat_label)], limits = discrete_lims) +
+    labs(x = "", y = "Relative risk", color = "Model") +
+    scale_color_manual(
+        values = c("Unadjusted" = "#2d6a2d", "Mutually adjusted" = "#252fa0"),
+        breaks = c("Unadjusted", "Mutually adjusted")
+    ) +
+    scale_x_continuous(breaks = category_breaks, labels = discrete_lims[category_breaks]) +
     scale_y_continuous(breaks = log_breaks, labels = plot_breaks, limits = y_limits, oob = scales::oob_keep, expand = expansion(0)) +
     coord_flip() +
-    theme_bw()
+    theme_bw() + 
+    theme(legend.position = "bottom")
 
 ggsave(paste0(images_filepath, "rr_disagreement_", date, ".pdf"), rr_plot, width = 12, height = 6)
+
+# RACE RISK RATIOS EXCLUDING VASCULAR DEMENTIA -----------------------------------
+
+## Compare unadjusted race estimates using the existing full-sample and survey
+## domain models. White remains the reference category in both samples.
+race_rr_plot_dt <- rbindlist(list(
+    "Including vascular dementia" = rr_results[pred == "race"],
+    "Excluding vascular dementia" = race_novascular_result
+), idcol = "sample")
+race_rr_plot_dt[, sample := factor(sample, levels = c("Including vascular dementia", "Excluding vascular dementia"))]
+race_rr_plot_dt[, type := factor(type, levels = c("Total differential\nclassification", "Algorithm < Clinical", "Algorithm > Clinical"))]
+race_levels <- algo_data[, levels(race)]
+race_rr_plot_dt[, race_label := sub("^race", "", cat)]
+
+## Put the full sample first within each race and share positions across layers.
+race_rr_plot_dt[, plot_position := match(race_label, rev(race_levels)) +
+    fifelse(sample == "Including vascular dementia", 0.12, -0.12)]
+## Reuse the main plot's log-risk axis and indicate confidence limits beyond it.
+race_rr_plot_dt[, lower_cap := pmax(rr_low, y_limits[1])]
+race_rr_plot_dt[, upper_cap := pmin(rr_high, y_limits[2])]
+
+race_rr_plot <- ggplot(race_rr_plot_dt, aes(
+    x = plot_position, y = rr, ymin = rr_low, ymax = rr_high, color = sample
+)) +
+    geom_point() +
+    geom_errorbar(width = 0) +
+    geom_segment(
+        data = race_rr_plot_dt[rr_low < y_limits[1]], aes(xend = plot_position, y = upper_cap, yend = lower_cap),
+        arrow = arrow(length = unit(0.3, "cm"), type = "closed"), show.legend = FALSE
+    ) +
+    geom_segment(
+        data = race_rr_plot_dt[rr_high > y_limits[2]], aes(xend = plot_position, y = lower_cap, yend = upper_cap),
+        arrow = arrow(length = unit(0.3, "cm"), type = "closed"), show.legend = FALSE
+    ) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
+    facet_wrap(~type, nrow = 1) +
+    labs(x = "Race/ethnicity", y = "Unadjusted relative risk", color = "Sample") +
+    scale_color_manual(
+        values = c("Including vascular dementia" = "#2d6a2d", "Excluding vascular dementia" = "#252fa0"),
+        breaks = c("Including vascular dementia", "Excluding vascular dementia")
+    ) +
+    scale_x_continuous(breaks = seq_along(race_levels), labels = rev(race_levels)) +
+    scale_y_continuous(breaks = log_breaks, labels = plot_breaks, limits = y_limits, oob = scales::oob_keep, expand = expansion(0)) +
+    coord_flip() +
+    theme_bw() +
+    theme(legend.position = "bottom")
+
+ggsave(paste0(images_filepath, "rr_race_vascular_comparison_", date, ".pdf"), race_rr_plot, width = 12, height = 4)
